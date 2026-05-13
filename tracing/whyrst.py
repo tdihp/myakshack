@@ -49,6 +49,10 @@ EXAMPLES
 
 CHANGELOG
 
+20250513.3  Replace __builtin_memcmp with word-by-word bpf_probe_read comparison
+            for IPv6 addresses. BCC <= 0.29 compiles memcmp to sub-function calls
+            (call -1) whose bytecode rewriting breaks jump offsets, causing
+            "jump out of range" verifier errors on load.
 20250513.2  Auto-detect traceable kprobe function (dev_queue_xmit/__dev_queue_xmit).
             Add -d/--direction to match source, destination, or both directions.
             Fix transport_header not set for nf_send_reset packets.
@@ -62,7 +66,7 @@ This script was developed with the assistance of a large language model (LLM).
 
 __author__ = "Ping He <tdihp@hotmail.com>"
 __license__ = "MIT"
-__version__ = "20250513.2"
+__version__ = "20250513.3"
 
 import argparse
 import ctypes
@@ -285,6 +289,23 @@ static inline u32 get_netns(struct sk_buff *skb) {
     return ns.inum;
 }
 
+// Word-by-word IPv6 address comparison.
+// Avoids __builtin_memcmp which compiles to BPF sub-function calls (call -1)
+// that BCC <= 0.29 can mishandle during bytecode rewriting, breaking jump offsets
+// ("jump out of range" verifier error).
+static inline int ipv6_addr_equal(const void *a, const void *b) {
+    u32 a0, a1, a2, a3, b0, b1, b2, b3;
+    bpf_probe_read(&a0, 4, a);
+    bpf_probe_read(&a1, 4, a + 4);
+    bpf_probe_read(&a2, 4, a + 8);
+    bpf_probe_read(&a3, 4, a + 12);
+    bpf_probe_read(&b0, 4, b);
+    bpf_probe_read(&b1, 4, b + 4);
+    bpf_probe_read(&b2, 4, b + 8);
+    bpf_probe_read(&b3, 4, b + 12);
+    return (a0 == b0) && (a1 == b1) && (a2 == b2) && (a3 == b3);
+}
+
 static inline int is_tcp_rst(unsigned char *head, u16 transport_header) {
     struct tcphdr tcph;
     bpf_probe_read(&tcph, sizeof(tcph), head + transport_header);
@@ -369,15 +390,15 @@ int trace_xmit(struct pt_regs *ctx) {
             transport_header = network_header + 40;
         unsigned char expected[16] = DEST_IPV6_BYTES;
 #ifdef MATCH_DIR_DST
-        if (__builtin_memcmp(&ip6h.daddr, expected, 16) != 0)
+        if (!ipv6_addr_equal(&ip6h.daddr, expected))
             return 0;
 #elif defined(MATCH_DIR_SRC)
-        if (__builtin_memcmp(&ip6h.saddr, expected, 16) != 0)
+        if (!ipv6_addr_equal(&ip6h.saddr, expected))
             return 0;
 #else
         // MATCH_DIR_BOTH: accept if either src or dst IPv6 matches
-        if (__builtin_memcmp(&ip6h.daddr, expected, 16) != 0 &&
-            __builtin_memcmp(&ip6h.saddr, expected, 16) != 0)
+        if (!ipv6_addr_equal(&ip6h.daddr, expected) &&
+            !ipv6_addr_equal(&ip6h.saddr, expected))
             return 0;
 #endif
         if (!is_tcp_rst(head, transport_header))
