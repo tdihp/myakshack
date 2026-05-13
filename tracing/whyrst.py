@@ -2,11 +2,13 @@
 # -*- coding: utf-8 -*-
 
 """
-whyrst -- trace why RST packets are being sent to a specific destination.
+whyrst -- trace why RST packets are being sent to/from a specific address.
 
-Attaches a kprobe to a configurable kernel function (default: dev_queue_xmit)
-and filters for TCP RST packets matching a given destination address and port.
-Periodically prints aggregated kernel stack trace counters.
+Attaches a kprobe to a kernel transmit function (auto-detected from
+dev_queue_xmit / __dev_queue_xmit, or user-specified) and filters for TCP RST
+packets matching a given address and port. By default matches both source and
+destination directions. Periodically prints aggregated kernel stack trace
+counters.
 
 DEPENDENCIES
 
@@ -21,7 +23,7 @@ On AlmaLinux 8 / RHEL 8:
 
 EXAMPLES
 
-* Capture RST packets to 10.0.0.1:443, print stacks on Ctrl-C:
+* Capture RST packets to/from 10.0.0.1:443, print stacks on Ctrl-C:
     python3 whyrst.py 10.0.0.1 443
 
 * Capture for 30 seconds:
@@ -30,7 +32,13 @@ EXAMPLES
 * Print aggregated stacks every 10 seconds (and at exit):
     python3 whyrst.py 10.0.0.1 443 30 10
 
-* Use ip_output instead of dev_queue_xmit:
+* Only match RSTs where 10.0.0.1:443 is the destination:
+    python3 whyrst.py 10.0.0.1 443 -d dst
+
+* Only match RSTs where 10.0.0.1:443 is the source:
+    python3 whyrst.py 10.0.0.1 443 -d src
+
+* Use ip_output instead of the auto-detected function:
     python3 whyrst.py 10.0.0.1 443 --func ip_output
 
 * Also print per-event trace with 5-tuple, netns, and stack:
@@ -41,7 +49,10 @@ EXAMPLES
 
 CHANGELOG
 
-v0.1  Initial release.
+20250513.2  Auto-detect traceable kprobe function (dev_queue_xmit/__dev_queue_xmit).
+            Add -d/--direction to match source, destination, or both directions.
+            Fix transport_header not set for nf_send_reset packets.
+20250513.1  Initial release.
 
 Copyright (c) 2025, Ping He.
 License: MIT
@@ -51,7 +62,7 @@ This script was developed with the assistance of a large language model (LLM).
 
 __author__ = "Ping He <tdihp@hotmail.com>"
 __license__ = "MIT"
-__version__ = "0.1"
+__version__ = "20250513.2"
 
 import argparse
 import ctypes
@@ -78,6 +89,67 @@ def get_btf():
         ["bpftool", "btf", "dump", "file", "/sys/kernel/btf/vmlinux", "-j"],
         check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     return dict((d['id'], d) for d in json.loads(proc.stdout.decode())['types'])
+
+
+DEFAULT_FUNC_CANDIDATES = ['dev_queue_xmit', '__dev_queue_xmit']
+
+_AVAILABLE_FILTER_FUNCTIONS_PATHS = [
+    '/sys/kernel/tracing/available_filter_functions',
+    '/sys/kernel/debug/tracing/available_filter_functions',
+]
+
+
+def _get_available_filter_functions_path():
+    for p in _AVAILABLE_FILTER_FUNCTIONS_PATHS:
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def is_traceable(func_name):
+    """Check if a kernel function is traceable (appears in available_filter_functions)."""
+    path = _get_available_filter_functions_path()
+    if path is None:
+        logger.warning("Cannot find available_filter_functions, "
+                       "skipping traceability check")
+        return True  # optimistic fallback
+    try:
+        with open(path, 'r') as f:
+            for line in f:
+                # Lines may have format: "func_name [module]" or just "func_name"
+                name = line.split()[0] if line.strip() else ''
+                if name == func_name:
+                    return True
+    except OSError as e:
+        logger.warning("Failed to read %s: %s", path, e)
+        return True  # optimistic fallback
+    return False
+
+
+def select_trace_func(explicit_func):
+    """Select the kernel function to trace.
+
+    If explicit_func is given, validate and return it.
+    Otherwise, pick the first traceable candidate from DEFAULT_FUNC_CANDIDATES.
+    """
+    if explicit_func is not None:
+        if not is_traceable(explicit_func):
+            logger.warning("Function '%s' may not be traceable (not found in "
+                           "available_filter_functions), trying anyway",
+                           explicit_func)
+        return explicit_func
+
+    for candidate in DEFAULT_FUNC_CANDIDATES:
+        if is_traceable(candidate):
+            logger.info("Auto-selected traceable function: %s", candidate)
+            return candidate
+
+    raise RuntimeError(
+        "None of the default functions %s are traceable on this kernel. "
+        "Use --func to specify a traceable function. "
+        "Check available functions with: "
+        "cat /sys/kernel/tracing/available_filter_functions | grep queue_xmit"
+        % DEFAULT_FUNC_CANDIDATES)
 
 
 KNOWN_SKB_POSITIONS = {
@@ -165,9 +237,14 @@ bpf_text = r'''
 #error "must define SKB_ARG"
 #endif
 
+// DIR_DST=0, DIR_SRC=1
+#define DIR_DST 0
+#define DIR_SRC 1
+
 struct key_t {
     u32 netns;
     int stack_id;
+    u8 dir;
 };
 
 BPF_STACK_TRACE(stacks, 16384);
@@ -183,6 +260,7 @@ struct event_t {
     u16 sport;
     u16 dport;
     u8 af;
+    u8 dir;
 };
 BPF_PERF_OUTPUT(events);
 #endif
@@ -207,14 +285,30 @@ static inline u32 get_netns(struct sk_buff *skb) {
     return ns.inum;
 }
 
-static inline int check_tcp_rst(unsigned char *head, u16 transport_header) {
+static inline int is_tcp_rst(unsigned char *head, u16 transport_header) {
     struct tcphdr tcph;
     bpf_probe_read(&tcph, sizeof(tcph), head + transport_header);
-    if (tcph.dest != htons(DEST_PORT))
-        return 0;
-    if (!(tcph.rst))
-        return 0;
-    return 1;
+    return tcph.rst ? 1 : 0;
+}
+
+// Returns matched direction (DIR_DST or DIR_SRC), or -1 if no match.
+static inline int match_port(unsigned char *head, u16 transport_header) {
+    struct tcphdr tcph;
+    bpf_probe_read(&tcph, sizeof(tcph), head + transport_header);
+#ifdef MATCH_DIR_DST
+    if (tcph.dest == htons(DEST_PORT))
+        return DIR_DST;
+#elif defined(MATCH_DIR_SRC)
+    if (tcph.source == htons(DEST_PORT))
+        return DIR_SRC;
+#else
+    // MATCH_DIR_BOTH: check dst first
+    if (tcph.dest == htons(DEST_PORT))
+        return DIR_DST;
+    if (tcph.source == htons(DEST_PORT))
+        return DIR_SRC;
+#endif
+    return -1;
 }
 
 int trace_xmit(struct pt_regs *ctx) {
@@ -231,6 +325,7 @@ int trace_xmit(struct pt_regs *ctx) {
     bpf_probe_read(&transport_header, sizeof(transport_header), &skb->transport_header);
 
     u8 af = 0;
+    u8 dir = 255;
 
 #ifdef MATCH_IPV4
     if (protocol == htons(ETH_P_IP)) {
@@ -238,10 +333,26 @@ int trace_xmit(struct pt_regs *ctx) {
         bpf_probe_read(&iph, sizeof(iph), head + network_header);
         if (iph.protocol != IPPROTO_TCP)
             return 0;
+        // Fix transport_header for packets where it wasn't set (e.g. nf_send_reset)
+        if (transport_header <= network_header)
+            transport_header = network_header + (iph.ihl << 2);
+#ifdef MATCH_DIR_DST
         if (iph.daddr != htonl(DEST_IPV4))
             return 0;
-        if (!check_tcp_rst(head, transport_header))
+#elif defined(MATCH_DIR_SRC)
+        if (iph.saddr != htonl(DEST_IPV4))
             return 0;
+#else
+        // MATCH_DIR_BOTH: accept if either src or dst IP matches
+        if (iph.daddr != htonl(DEST_IPV4) && iph.saddr != htonl(DEST_IPV4))
+            return 0;
+#endif
+        if (!is_tcp_rst(head, transport_header))
+            return 0;
+        int port_dir = match_port(head, transport_header);
+        if (port_dir < 0)
+            return 0;
+        dir = (u8)port_dir;
         af = 4;
         goto matched;
     }
@@ -253,11 +364,28 @@ int trace_xmit(struct pt_regs *ctx) {
         bpf_probe_read(&ip6h, sizeof(ip6h), head + network_header);
         if (ip6h.nexthdr != IPPROTO_TCP)
             return 0;
+        // Fix transport_header for packets where it wasn't set
+        if (transport_header <= network_header)
+            transport_header = network_header + 40;
         unsigned char expected[16] = DEST_IPV6_BYTES;
+#ifdef MATCH_DIR_DST
         if (__builtin_memcmp(&ip6h.daddr, expected, 16) != 0)
             return 0;
-        if (!check_tcp_rst(head, transport_header))
+#elif defined(MATCH_DIR_SRC)
+        if (__builtin_memcmp(&ip6h.saddr, expected, 16) != 0)
             return 0;
+#else
+        // MATCH_DIR_BOTH: accept if either src or dst IPv6 matches
+        if (__builtin_memcmp(&ip6h.daddr, expected, 16) != 0 &&
+            __builtin_memcmp(&ip6h.saddr, expected, 16) != 0)
+            return 0;
+#endif
+        if (!is_tcp_rst(head, transport_header))
+            return 0;
+        int port_dir = match_port(head, transport_header);
+        if (port_dir < 0)
+            return 0;
+        dir = (u8)port_dir;
         af = 6;
         goto matched;
     }
@@ -269,6 +397,7 @@ matched:;
     struct key_t key = {};
     key.netns = get_netns(skb);
     key.stack_id = stacks.get_stackid(ctx, 0);
+    key.dir = dir;
     u64 zero = 0;
     u64 *val = stack_counts.lookup_or_try_init(&key, &zero);
     if (val) {
@@ -280,6 +409,7 @@ matched:;
         struct event_t event = {};
         event.ts = bpf_ktime_get_ns();
         event.af = af;
+        event.dir = dir;
         event.netns = key.netns;
         event.stack_id = key.stack_id;
         struct tcphdr tcph;
@@ -319,6 +449,7 @@ class Event(ctypes.Structure):
         ('sport', ctypes.c_uint16),
         ('dport', ctypes.c_uint16),
         ('af', ctypes.c_uint8),
+        ('dir', ctypes.c_uint8),
     ]
 
 # --------------------------------------------------------------------------
@@ -331,9 +462,9 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument('dest_addr', type=ip_address,
-                        help='destination address to filter (IPv4 or IPv6)')
+                        help='address to filter (IPv4 or IPv6)')
     parser.add_argument('dest_port', type=int,
-                        help='destination TCP port to filter')
+                        help='TCP port to filter')
     parser.add_argument('timeout', type=int, nargs='?', default=None,
                         help='seconds to capture before exiting')
     parser.add_argument('period', type=int, nargs='?', default=None,
@@ -345,8 +476,13 @@ def main():
     parser.add_argument('--trace', action='store_true',
                         help='print per-event trace with 5-tuple, netns, '
                         'and kernel stack (in addition to stats)')
-    parser.add_argument('--func', default='dev_queue_xmit',
-                        help='kernel function to probe (default: dev_queue_xmit)')
+    parser.add_argument('--func', default=None,
+                        help='kernel function to probe (default: auto-detect '
+                        'from dev_queue_xmit, __dev_queue_xmit)')
+    parser.add_argument('-d', '--direction', default='both',
+                        choices=['src', 'dst', 'both'],
+                        help='match address/port as source, destination, or '
+                        'both (default: both)')
     parser.add_argument('--bpf', action='store_true',
                         help='print BPF program text and exit')
     parser.add_argument('-v', '--verbose', action='store_true',
@@ -355,6 +491,9 @@ def main():
 
     if args.verbose:
         logger.setLevel(logging.DEBUG)
+
+    # Auto-detect or validate trace function
+    func = select_trace_func(args.func)
 
     # Determine which protocols to match
     addr = args.dest_addr
@@ -383,13 +522,13 @@ def main():
     else:
         logger.info("No kernel BTF at %s, using hardcoded defaults", btf_path)
 
-    skb_pos = find_skb_arg_position(btf, args.func)
-    logger.info("Function '%s': sk_buff is arg %d", args.func, skb_pos)
+    skb_pos = find_skb_arg_position(btf, func)
+    logger.info("Function '%s': sk_buff is arg %d", func, skb_pos)
 
     if skb_pos > 5:
         parser.error(
             f"sk_buff argument position {skb_pos} exceeds PT_REGS_PARM5 "
-            f"limit for function '{args.func}'")
+            f"limit for function '{func}'")
 
     # Map arg position to PT_REGS_PARMx
     skb_arg_expr = f'PT_REGS_PARM{skb_pos}(ctx)'
@@ -415,6 +554,15 @@ def main():
     if trace_mode:
         bpfargs['TRACE_MODE'] = '1'
 
+    # Direction matching
+    direction = args.direction
+    if direction == 'dst':
+        bpfargs['MATCH_DIR_DST'] = '1'
+    elif direction == 'src':
+        bpfargs['MATCH_DIR_SRC'] = '1'
+    else:
+        bpfargs['MATCH_DIR_BOTH'] = '1'
+
     bpf_text_rendered = '\n'.join(
         f"#define {k} {v}" for k, v in bpfargs.items()) + '\n' + bpf_text
 
@@ -423,11 +571,12 @@ def main():
         return 0
 
     b = BPF(text=bpf_text_rendered)
-    b.attach_kprobe(event=args.func, fn_name='trace_xmit')
+    b.attach_kprobe(event=func, fn_name='trace_xmit')
 
     running = [True]
 
     def print_stats(label=""):
+        dir_labels = {0: 'dst', 1: 'src'}
         stack_counts = b["stack_counts"]
         stacks_map = b["stacks"]
         items = list(stack_counts.items())
@@ -435,27 +584,31 @@ def main():
         if not items:
             print("\n[%s]%s No RST packets captured." % (ts, label))
             return
-        # Group by netns: {netns: [(stack_id, count), ...]}
-        by_netns = {}
+        # Group by (netns, dir): {(netns, dir): [(stack_id, count), ...]}
+        by_group = {}
         for k, v in items:
             count = v.value
             if count <= 0:
                 continue
             netns = k.netns
             stack_id = k.stack_id
-            by_netns.setdefault(netns, []).append((stack_id, count))
-        if not by_netns:
+            d = k.dir
+            by_group.setdefault((netns, d), []).append((stack_id, count))
+        if not by_group:
             print("\n[%s]%s No RST packets captured." % (ts, label))
             stack_counts.clear()
             return
-        total_stacks = sum(len(v) for v in by_netns.values())
+        total_stacks = sum(len(v) for v in by_group.values())
+        netnses = set(g[0] for g in by_group)
         print("\n[%s]%s Aggregated RST stack counts "
               "(%d unique stacks, %d netns):" % (
-                  ts, label, total_stacks, len(by_netns)))
+                  ts, label, total_stacks, len(netnses)))
         print("-" * 60)
-        for netns in sorted(by_netns):
-            entries = sorted(by_netns[netns], key=lambda x: x[1], reverse=True)
-            print("  netns=%d" % netns)
+        for (netns, d) in sorted(by_group):
+            entries = sorted(by_group[(netns, d)],
+                             key=lambda x: x[1], reverse=True)
+            dir_label = dir_labels.get(d, '?')
+            print("  netns=%d dir=%s" % (netns, dir_label))
             for stack_id, count in entries:
                 print("    Count: %d" % count)
                 if stack_id >= 0:
@@ -474,14 +627,16 @@ def main():
         event = ctypes.cast(data, ctypes.POINTER(Event)).contents
         event_time = boot_time + event.ts / 1e9
         ts = datetime.fromtimestamp(event_time).strftime('%H:%M:%S.%f')
+        dir_label = 'dst' if event.dir == 0 else 'src'
         if event.af == 4:
             saddr = str(IPv4Address(bytes(event.saddr[:4])))
             daddr = str(IPv4Address(bytes(event.daddr[:4])))
         else:
             saddr = str(IPv6Address(bytes(event.saddr)))
             daddr = str(IPv6Address(bytes(event.daddr)))
-        print("%s %s:%d -> %s:%d netns=%d" % (
-            ts, saddr, event.sport, daddr, event.dport, event.netns))
+        print("%s [%s] %s:%d -> %s:%d netns=%d" % (
+            ts, dir_label, saddr, event.sport, daddr, event.dport,
+            event.netns))
         stacks_map = b["stacks"]
         if event.stack_id >= 0:
             for addr in stacks_map.walk(event.stack_id):
@@ -494,17 +649,13 @@ def main():
     if trace_mode:
         b["events"].open_perf_buffer(trace_callback)
 
-    # Custom delayfunc that polls perf buffer while waiting
+    # Custom delayfunc that polls perf buffer while waiting.
+    # The scheduler's run() loop handles re-calling if we return early.
     def poll_sleep(duration):
-        epsilon = 0.01
-        remaining = duration
-        while remaining > epsilon and running[0]:
-            t0 = time.time()
-            timeout_ms = max(1, min(int(remaining * 1000), 100))
-            b.perf_buffer_poll(timeout=timeout_ms)
-            remaining -= (time.time() - t0)
-        if remaining > 0:
-            time.sleep(min(remaining, epsilon))
+        if duration < 0.001:
+            time.sleep(duration)
+        else:
+            b.perf_buffer_poll(timeout=int(duration * 1000))
 
     delayfunc = poll_sleep if trace_mode else time.sleep
     scheduler = sched.scheduler(time.time, delayfunc)
